@@ -1,0 +1,254 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "OpenAV device microservice",
+    "version": "0.0.0",
+    "description": "Controls AV devices through a device driver. Register a device once with its address and credentials, then read and change its settings at /devices/{id}/....\n\nReads are served from a cache that the microservice keeps fresh by polling the device while it is in use. When a value isn't cached yet, a GET answers 503 at once, or waits for the device when the client asks with `Prefer: wait=<seconds>` or `?wait=<ms>`. A PUT is queued and answers 202, or waits for the device to confirm when asked the same way.",
+    "license": { "name": "See the driver repository" }
+  },
+  "security": [{ "apiKeyHeader": [] }, { "bearer": [] }, {}],
+  "tags": [
+    { "name": "Devices", "description": "Register the devices this microservice controls" },
+    { "name": "Device endpoints", "description": "Read and change device settings" },
+    { "name": "Service", "description": "Health, information and documents" }
+  ],
+  "paths": {
+    "/healthz": {
+      "get": {
+        "tags": ["Service"],
+        "summary": "Liveness check",
+        "operationId": "getHealth",
+        "security": [],
+        "responses": {
+          "200": { "description": "The service is running", "content": { "application/json": { "schema": { "type": "object", "properties": { "status": { "type": "string", "const": "ok" } } } } } }
+        }
+      }
+    },
+    "/info": {
+      "get": {
+        "tags": ["Service"],
+        "summary": "Microservice name and versions",
+        "operationId": "getInfo",
+        "responses": {
+          "200": { "description": "Service information", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Info" } } } },
+          "401": { "$ref": "#/components/responses/Unauthorized" }
+        }
+      }
+    },
+    "/errors": {
+      "get": {
+        "tags": ["Service"],
+        "summary": "Read and clear errors not tied to a device",
+        "operationId": "getServiceErrors",
+        "responses": {
+          "200": { "description": "Errors recorded since the last read, oldest first", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorList" } } } },
+          "401": { "$ref": "#/components/responses/Unauthorized" }
+        }
+      }
+    },
+    "/openapi.json": {
+      "get": {
+        "tags": ["Service"],
+        "summary": "This document",
+        "operationId": "getOpenAPI",
+        "responses": { "200": { "description": "OpenAPI document", "content": { "application/json": { "schema": { "type": "object" } } } } }
+      }
+    },
+    "/asyncapi.json": {
+      "get": {
+        "tags": ["Service"],
+        "summary": "AsyncAPI document for the WebSocket interface",
+        "operationId": "getAsyncAPI",
+        "responses": { "200": { "description": "AsyncAPI 3.0 document", "content": { "application/json": { "schema": { "type": "object" } } } } }
+      }
+    },
+    "/ws": {
+      "get": {
+        "tags": ["Service"],
+        "summary": "WebSocket interface",
+        "description": "Upgrades to a WebSocket for pushed value changes and for gets and sets. Messages are described in the AsyncAPI document at /asyncapi.json. Browsers, which can't set headers on a WebSocket, can pass the API key as ?token=.",
+        "operationId": "openWebSocket",
+        "parameters": [{ "name": "token", "in": "query", "required": false, "schema": { "type": "string" }, "description": "API key, for clients that can't set headers" }],
+        "responses": {
+          "101": { "description": "Switching to the WebSocket protocol" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "503": { "description": "Too many WebSocket clients", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } }
+        }
+      }
+    },
+    "/devices": {
+      "get": {
+        "tags": ["Devices"],
+        "summary": "List registered devices",
+        "operationId": "listDevices",
+        "responses": {
+          "200": { "description": "Registered devices (passwords are never returned)", "content": { "application/json": { "schema": { "type": "array", "items": { "$ref": "#/components/schemas/DeviceView" } } } } },
+          "401": { "$ref": "#/components/responses/Unauthorized" }
+        }
+      },
+      "post": {
+        "tags": ["Devices"],
+        "summary": "Register or replace a device",
+        "operationId": "putDevice",
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Device" } } } },
+        "responses": {
+          "201": { "description": "Registered", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/DeviceView" } } } },
+          "200": { "description": "Replaced an existing device with the same id", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/DeviceView" } } } },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" }
+        }
+      }
+    },
+    "/devices/{id}": {
+      "parameters": [{ "$ref": "#/components/parameters/DeviceId" }],
+      "get": {
+        "tags": ["Devices"],
+        "summary": "Get a registered device",
+        "operationId": "getDevice",
+        "responses": {
+          "200": { "description": "The device (password redacted)", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/DeviceView" } } } },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      },
+      "delete": {
+        "tags": ["Devices"],
+        "summary": "Remove a device",
+        "description": "Closes its connection and clears its cached values and errors.",
+        "operationId": "deleteDevice",
+        "responses": {
+          "204": { "description": "Removed" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    },
+    "/devices/{id}/errors": {
+      "parameters": [{ "$ref": "#/components/parameters/DeviceId" }],
+      "get": {
+        "tags": ["Devices"],
+        "summary": "Read and clear a device's errors",
+        "operationId": "getDeviceErrors",
+        "responses": {
+          "200": { "description": "Errors recorded since the last read, oldest first", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorList" } } } },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    },
+    "/devices/{id}/{setting}": {
+      "parameters": [{ "$ref": "#/components/parameters/DeviceId" }, { "$ref": "#/components/parameters/Setting" }]
+    },
+    "/devices/{id}/{setting}/{arg1}": {
+      "parameters": [{ "$ref": "#/components/parameters/DeviceId" }, { "$ref": "#/components/parameters/Setting" }, { "$ref": "#/components/parameters/Arg1" }]
+    },
+    "/devices/{id}/{setting}/{arg1}/{arg2}": {
+      "parameters": [{ "$ref": "#/components/parameters/DeviceId" }, { "$ref": "#/components/parameters/Setting" }, { "$ref": "#/components/parameters/Arg1" }, { "$ref": "#/components/parameters/Arg2" }]
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "apiKeyHeader": { "type": "apiKey", "in": "header", "name": "X-API-Key", "description": "Required when the service runs with API_KEY set" },
+      "bearer": { "type": "http", "scheme": "bearer", "description": "The API key as a bearer token" }
+    },
+    "parameters": {
+      "DeviceId": { "name": "id", "in": "path", "required": true, "description": "Device id given at registration", "schema": { "type": "string", "pattern": "^[A-Za-z0-9._~-]{1,128}$" } },
+      "Setting": { "name": "setting", "in": "path", "required": true, "description": "Driver setting, e.g. power, volume, videoroute. See the driver's documentation.", "schema": { "type": "string" } },
+      "Arg1": { "name": "arg1", "in": "path", "required": true, "description": "First setting argument, e.g. an output or channel number", "schema": { "type": "string" } },
+      "Arg2": { "name": "arg2", "in": "path", "required": true, "description": "Second setting argument", "schema": { "type": "string" } },
+      "Wait": { "name": "wait", "in": "query", "required": false, "description": "Milliseconds to wait for the device: on a GET when the value isn't cached, on a PUT for the device to confirm. Capped by the service's CACHE_MISS_WAIT_MAX_MS. Takes precedence over Prefer.", "schema": { "type": "integer", "minimum": 0 } },
+      "Prefer": { "name": "Prefer", "in": "header", "required": false, "description": "RFC 7240 preference; `wait=<seconds>` asks the service to wait for the device, as with ?wait.", "schema": { "type": "string", "examples": ["wait=5"] } }
+    },
+    "pathItems": {
+      "GenericEndpoint": {
+        "get": {
+          "tags": ["Device endpoints"],
+          "summary": "Read a device setting",
+          "description": "Returns the cached value. On a cache miss, answers 503 at once unless a wait was requested (or configured), in which case it waits for the device read.",
+          "parameters": [{ "$ref": "#/components/parameters/Wait" }, { "$ref": "#/components/parameters/Prefer" }],
+          "responses": {
+            "200": { "description": "The current value", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Value" } } } },
+            "401": { "$ref": "#/components/responses/Unauthorized" },
+            "404": { "$ref": "#/components/responses/NotFound" },
+            "500": { "$ref": "#/components/responses/DriverError" },
+            "502": { "$ref": "#/components/responses/DeviceError" },
+            "503": { "$ref": "#/components/responses/NotCachedYet" },
+            "504": { "$ref": "#/components/responses/DeviceTimeout" }
+          }
+        },
+        "put": {
+          "tags": ["Device endpoints"],
+          "summary": "Change a device setting",
+          "description": "Queues the change and answers 202. With a wait requested, answers once the device confirms (200) or rejects (502) the change. When a change is rejected, the cached value is dropped and read back from the device.",
+          "parameters": [{ "$ref": "#/components/parameters/Wait" }, { "$ref": "#/components/parameters/Prefer" }],
+          "requestBody": { "required": true, "description": "The new value as JSON, e.g. \"on\" or 40", "content": { "application/json": { "schema": {} } } },
+          "responses": {
+            "200": { "description": "The device confirmed the change", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Value" } } } },
+            "202": { "$ref": "#/components/responses/Accepted" },
+            "400": { "$ref": "#/components/responses/BadRequest" },
+            "401": { "$ref": "#/components/responses/Unauthorized" },
+            "404": { "$ref": "#/components/responses/NotFound" },
+            "502": { "$ref": "#/components/responses/DeviceError" },
+            "504": { "$ref": "#/components/responses/DeviceTimeout" }
+          }
+        }
+      }
+    },
+    "responses": {
+      "Accepted": { "description": "The change is queued", "content": { "application/json": { "schema": { "type": "object", "properties": { "status": { "type": "string", "const": "accepted" }, "value": {} } } } } },
+      "BadRequest": { "description": "The request is invalid", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+      "Unauthorized": { "description": "Missing or invalid API key", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+      "NotFound": { "description": "No device with this id", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+      "DriverError": { "description": "The driver produced a value that isn't JSON", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+      "DeviceError": { "description": "The device read or change failed", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+      "NotCachedYet": { "description": "No value cached yet and no wait requested; a device read is queued", "headers": { "Retry-After": { "schema": { "type": "integer" } } }, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+      "DeviceTimeout": { "description": "The device didn't answer within the wait; the work stays queued", "headers": { "Retry-After": { "schema": { "type": "integer" } } }, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } }
+    },
+    "schemas": {
+      "Device": {
+        "type": "object",
+        "required": ["id", "host"],
+        "properties": {
+          "id": { "type": "string", "pattern": "^[A-Za-z0-9._~-]{1,128}$", "description": "Your name for the device, used in URLs" },
+          "host": { "type": "string", "description": "Hostname or IPv4 address" },
+          "port": { "type": "integer", "minimum": 0, "maximum": 65535, "description": "Defaults to the driver's port, or its SSH port when protocol is ssh" },
+          "protocol": { "type": "string", "enum": ["", "tcp", "udp", "ssh", "telnet"], "description": "Leave empty to use the driver's default" },
+          "username": { "type": "string", "description": "Can't contain '|', '@', ':', '/' or spaces" },
+          "password": { "type": "string", "writeOnly": true, "description": "Can't contain '|', '@' or ':'" },
+          "passwordEnv": { "type": "string", "description": "Environment variable holding the password, used when password is empty" },
+          "cacheMissWaitMs": { "type": "integer", "minimum": 0, "description": "Default cache-miss wait for this device, in milliseconds" }
+        }
+      },
+      "DeviceView": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "host": { "type": "string" },
+          "port": { "type": "integer" },
+          "protocol": { "type": "string" },
+          "username": { "type": "string" },
+          "password": { "type": "string", "const": "***", "description": "Present when a password is set" },
+          "passwordEnv": { "type": "string" },
+          "cacheMissWaitMs": { "type": "integer" }
+        }
+      },
+      "Value": {
+        "type": "object",
+        "required": ["value"],
+        "properties": {
+          "value": { "description": "The setting's value; its type depends on the driver" },
+          "updated": { "type": "string", "format": "date-time", "description": "When the value was last read or written" }
+        }
+      },
+      "Error": { "type": "object", "required": ["error"], "properties": { "error": { "type": "string" } } },
+      "ErrorList": {
+        "type": "array",
+        "items": { "type": "object", "properties": { "time": { "type": "string" }, "message": { "type": "string" } } }
+      },
+      "Info": {
+        "type": "object",
+        "properties": { "name": { "type": "string" }, "frameworkVersion": { "type": "string" }, "websocket": { "type": "boolean" } }
+      }
+    }
+  }
+}

@@ -1,0 +1,143 @@
+{
+  "asyncapi": "3.0.0",
+  "info": {
+    "title": "OpenAV device microservice WebSocket interface",
+    "version": "2.0.0",
+    "description": "Connect to /ws (enabled with WEBSOCKET_ENABLED=true). Subscribe to device endpoints to have each change pushed, and send gets and sets over the same connection. Every request may carry an id, which is echoed in its result. When the service runs with API_KEY set, send it as an X-API-Key header or, from a browser, as ?token=."
+  },
+  "channels": {
+    "ws": {
+      "address": "/ws",
+      "messages": {
+        "subscribe": { "$ref": "#/components/messages/subscribe" },
+        "unsubscribe": { "$ref": "#/components/messages/unsubscribe" },
+        "get": { "$ref": "#/components/messages/get" },
+        "set": { "$ref": "#/components/messages/set" },
+        "value": { "$ref": "#/components/messages/value" },
+        "error": { "$ref": "#/components/messages/error" },
+        "result": { "$ref": "#/components/messages/result" }
+      }
+    }
+  },
+  "operations": {
+    "sendRequest": {
+      "action": "receive",
+      "channel": { "$ref": "#/channels/ws" },
+      "summary": "Requests a client sends",
+      "messages": [
+        { "$ref": "#/channels/ws/messages/subscribe" },
+        { "$ref": "#/channels/ws/messages/unsubscribe" },
+        { "$ref": "#/channels/ws/messages/get" },
+        { "$ref": "#/channels/ws/messages/set" }
+      ]
+    },
+    "pushUpdates": {
+      "action": "send",
+      "channel": { "$ref": "#/channels/ws" },
+      "summary": "Messages the service sends",
+      "messages": [
+        { "$ref": "#/channels/ws/messages/value" },
+        { "$ref": "#/channels/ws/messages/error" },
+        { "$ref": "#/channels/ws/messages/result" }
+      ]
+    }
+  },
+  "components": {
+    "messages": {
+      "subscribe": {
+        "summary": "Get the current value of each endpoint now and every change after. \"*\" means every endpoint the service has cached for the device. Subscribed endpoints keep being polled while the connection is open.",
+        "payload": {
+          "type": "object",
+          "required": ["op", "device", "endpoints"],
+          "properties": {
+            "op": { "const": "subscribe" },
+            "id": { "type": "string" },
+            "device": { "type": "string" },
+            "endpoints": { "type": "array", "items": { "type": "string" }, "examples": [["power", "volume/1"], ["*"]] }
+          }
+        }
+      },
+      "unsubscribe": {
+        "summary": "Stop updates for some endpoints, or for the whole device when endpoints is omitted",
+        "payload": {
+          "type": "object",
+          "required": ["op", "device"],
+          "properties": {
+            "op": { "const": "unsubscribe" },
+            "id": { "type": "string" },
+            "device": { "type": "string" },
+            "endpoints": { "type": "array", "items": { "type": "string" } }
+          }
+        }
+      },
+      "get": {
+        "summary": "Read a value; same rules and statuses as HTTP GET",
+        "payload": {
+          "type": "object",
+          "required": ["op", "device", "endpoint"],
+          "properties": {
+            "op": { "const": "get" },
+            "id": { "type": "string" },
+            "device": { "type": "string" },
+            "endpoint": { "type": "string", "examples": ["volume/1"] },
+            "wait": { "type": "integer", "minimum": 0, "description": "Milliseconds to wait for the device on a cache miss" }
+          }
+        }
+      },
+      "set": {
+        "summary": "Change a value; same rules and statuses as HTTP PUT",
+        "payload": {
+          "type": "object",
+          "required": ["op", "device", "endpoint", "value"],
+          "properties": {
+            "op": { "const": "set" },
+            "id": { "type": "string" },
+            "device": { "type": "string" },
+            "endpoint": { "type": "string" },
+            "value": { "description": "The new value" },
+            "wait": { "type": "integer", "minimum": 0, "description": "Milliseconds to wait for the device to confirm" }
+          }
+        }
+      },
+      "value": {
+        "summary": "A subscribed endpoint's current value, sent on subscribe and whenever it changes",
+        "payload": {
+          "type": "object",
+          "required": ["type", "device", "endpoint", "value"],
+          "properties": {
+            "type": { "const": "value" },
+            "device": { "type": "string" },
+            "endpoint": { "type": "string" },
+            "value": {},
+            "updated": { "type": "string", "format": "date-time" }
+          }
+        }
+      },
+      "error": {
+        "summary": "An error recorded for a subscribed device, including rejected changes",
+        "payload": {
+          "type": "object",
+          "required": ["type", "message"],
+          "properties": {
+            "type": { "const": "error" },
+            "device": { "type": "string" },
+            "message": { "type": "string" }
+          }
+        }
+      },
+      "result": {
+        "summary": "The answer to a request, with an HTTP status code (200, 202, 400, 404, 502, 503 or 504)",
+        "payload": {
+          "type": "object",
+          "required": ["type", "status"],
+          "properties": {
+            "type": { "const": "result" },
+            "id": { "type": "string" },
+            "status": { "type": "integer" },
+            "body": { "description": "For get and set, the same body HTTP returns" }
+          }
+        }
+      }
+    }
+  }
+}

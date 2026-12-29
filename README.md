@@ -1,11 +1,102 @@
 # Microservice Framework
-This is the primary version of the microservice_framework.go file that is in use by microservices. This repo should help to consolidate updates to the shared framework. All microservices should try to stay up to date with the latest version of this file. This repository should be added to microservices as a submodule to facilitate pulling changes.
+This is the shared framework used by the OpenAV device microservices. A device driver supplies the code that talks to one kind of device; the framework turns it into a web service any control system can use:
+
+- Devices are registered once by id, so credentials never appear in a URL.
+- The API is described by an OpenAPI document at `/openapi.json`.
+- Values are cached and kept fresh by polling the device while it is in use.
+- Clients can choose to wait for the real device value, or for a change to be confirmed.
+- An optional WebSocket pushes changes as they happen.
+
+This repository should be added to microservices as a submodule to facilitate pulling changes.
+
+## Using the API
+It performs the following:
+
+1. Register a device: `POST /devices` with `{"id": "projector1", "host": "10.0.0.20", "password": "secret"}`.
+2. Read a setting: `GET /devices/projector1/power` returns `{"value": "on", "updated": "..."}`.
+3. Change a setting: `PUT /devices/projector1/power` with the JSON value `"off"` returns `202 Accepted`.
+
+The setting names and their arguments come from the driver, e.g. `GET /devices/switcher1/videoroute/2` for output 2. See the driver's README.
+
+### Device fields
+| Field | Meaning |
+|---|---|
+| `id` | Your name for the device, used in URLs |
+| `host` | Hostname or IPv4 address |
+| `port` | Defaults to the driver's port |
+| `protocol` | `tcp`, `udp`, `ssh` or `telnet`; leave empty for the driver's default |
+| `username`, `password` | Can't contain `\|`, `@` or `:` |
+| `passwordEnv` | Environment variable holding the password, instead of `password` |
+| `cacheMissWaitMs` | Default cache-miss wait for this device |
+
+Devices can also be loaded at startup from a JSON array, in the file named by `DEVICES_FILE` or in `DEVICES_JSON`. The API never returns a password, and passwords are removed from logs and error messages.
+
+### When a value isn't cached yet
+The first read of a setting has no cached value. By default the GET answers `503` with `Retry-After`, and the device read is queued. To wait for the device instead, send `Prefer: wait=5` (seconds) or `?wait=5000` (milliseconds):
+
+- `200` with the device's value
+- `502` if the device read failed
+- `504` if the device didn't answer in time; the read stays queued
+
+### Waiting for a change to be confirmed
+A PUT answers `202` as soon as the change is queued. With `Prefer: wait` or `?wait`, it answers once the device has accepted (`200`) or rejected (`502`) the change, or `504` on timeout. When a device rejects a change, its cached value is dropped and read back from the device.
+
+### Other endpoints
+| Endpoint | Purpose |
+|---|---|
+| `GET /devices`, `GET /devices/{id}`, `DELETE /devices/{id}` | List, read and remove devices |
+| `GET /devices/{id}/errors` | Read and clear a device's errors |
+| `GET /errors` | Read and clear errors not tied to a device |
+| `GET /healthz` | Liveness check, never needs the API key |
+| `GET /info` | Microservice name and framework version |
+| `GET /openapi.json` | OpenAPI 3.1 document |
+
+### WebSocket
+Set `WEBSOCKET_ENABLED=true` to open `/ws`. Messages are JSON:
+
+- `{"op": "subscribe", "device": "projector1", "endpoints": ["power", "volume/1"]}` sends each value now and whenever it changes. `"*"` subscribes to every cached endpoint of the device.
+- `{"op": "get", ...}` and `{"op": "set", ...}` work like GET and PUT, including `"wait"`.
+- Every request can carry an `"id"`, echoed in its `{"type": "result"}` reply.
+
+Subscribed endpoints keep being polled while the connection is open. The messages are described in the AsyncAPI document at `/asyncapi.json`.
+
+### Settings
+Set these environment variables on the container. Drivers can also set the matching Go variable before calling `framework.Startup()`.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `PORT` | `80` | HTTP port |
+| `API_KEY` | none | Require this key as `X-API-Key` or `Authorization: Bearer` (or `?token=` on `/ws`) |
+| `CACHE_MISS_WAIT_MS` | `0` | Default GET wait on a cache miss |
+| `SET_WAIT_MS` | `0` | Default PUT wait for confirmation |
+| `CACHE_MISS_WAIT_MAX_MS` | `15000` | Longest wait a client can ask for |
+| `DEVICES_FILE`, `DEVICES_JSON` | none | Devices to register at startup |
+| `WEBSOCKET_ENABLED` | `false` | Open `/ws` |
+| `WEBSOCKET_MAX_CLIENTS` | `50` | WebSocket connection limit |
+| `WEBSOCKET_SEND_BUFFER` | `256` | Messages queued per client; a client that falls this far behind is disconnected |
+| `WEBSOCKET_PING_S` | `30` | Keepalive ping interval |
+| `WEBSOCKET_ALLOWED_ORIGINS` | none | Browser origins allowed to connect, e.g. `panel.example.edu` |
+
+Device calls run one at a time across the whole microservice, so a wait includes time spent behind other devices' calls.
+
+## Describing Driver Endpoints
+Drivers can describe their endpoints so they appear by name in `/openapi.json`. Endpoints that aren't described still work through the generic `/devices/{id}/{setting}/...` routes.
+<pre>
+framework.RegisterEndpoint(framework.EndpointSpec{
+    Setting:     "videoroute",
+    Args:        []string{"output"},
+    Description: "Input routed to an output",
+    Readable:    true,
+    Writable:    true,
+    ValueSchema: map[string]interface{}{"type": "string"},
+})
+</pre>
 
 ## File Updates
 You can test changes to the framework locally if you are debugging and want to minimize commits to the primary framework file. However, before rolling out any changes to a microservice in production, this repository must be updated. All microservices must then pull the latest changes to the microservice-framework as soon as possible.
 
 ### Versions
-Whenever a commit is made, please update the version comment at the top of the framework file.
+Whenever a commit is made, please update the version comment at the top of the framework file and `FrameworkVersion` in `framework/openapi.go`.
 
 ##### Format: version X.Y.Z
 
@@ -36,3 +127,10 @@ Then in the root of your repo, run:
 git submodule sync
 git submodule update --remote --init
 </pre>
+
+## Testing
+Run the tests with:
+<pre>
+bash scripts/test.sh
+</pre>
+The framework has no go.mod of its own, so the script copies it into a temporary module first. Add `-race` to run the race detector (it needs cgo).
