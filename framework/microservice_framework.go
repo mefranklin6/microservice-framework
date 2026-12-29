@@ -1,4 +1,4 @@
-//version 2.0.0
+//version 2.1.0
 
 package framework
 
@@ -41,7 +41,7 @@ var KeepRefreshingFor = 300               // seconds (should be 300 after debugg
 var ReadNoSleepTries = 5
 var MaxReadTries = 6
 var ReadFailSleep = 500 // milliseconds
-var FunctionStackFull = 100
+var FunctionStackFull = 50000 // FUNCTION_STACK_FULL; warns when the refresh queue grows past this
 var ReportOlderInterval = 120 // seconds (used to throttle function stack errors when network connectivity is gone)
 var DefaultSocketPort int
 var DefaultSSHPort = 22 // Default is 22.  Extron uses 22023
@@ -129,17 +129,22 @@ func Startup() {
 		}
 	}()
 
+	applyLogSettings()
+	applyEnvOverrides()
+	applyConcurrencySettings()
+
 	if !validGlobals() {
 		AddToErrors("all", function+" - invalid configuration, cannot start")
 		return
 	}
 
-	Log(MicroserviceName + " using OpenAV microservice framework")
+	LogInfo(MicroserviceName + " using OpenAV microservice framework " + FrameworkVersion +
+		" (device concurrency: " + DeviceConcurrency + ")")
 
-	applyEnvOverrides()
 	if err := loadDevicesFromEnvironment(); err != nil {
 		AddToErrors("all", function+" - couldn't load devices: "+err.Error())
 	}
+	go watchDevicesFile()
 
 	// echo instance
 	router := echo.New()
@@ -152,7 +157,7 @@ func Startup() {
 	registerMicroserviceFunctions(router)
 
 	// start server
-	Log("Starting web server on port " + strconv.Itoa(HTTPPort))
+	LogInfo("Starting web server on port " + strconv.Itoa(HTTPPort))
 	router.Logger.Fatal(router.Start(":" + strconv.Itoa(HTTPPort)))
 }
 
@@ -174,7 +179,11 @@ func call(socketKey string, funcName string, params ...interface{}) (result inte
 		in[k] = reflect.ValueOf(param)
 	}
 	var res []reflect.Value
-	res = f.Call(in)
+	res = func() []reflect.Value {
+		releaseSlot := acquireCallSlot() // caps concurrent driver calls (MaxConcurrentDeviceCalls)
+		defer releaseSlot()              // also when the driver panics
+		return f.Call(in)
+	}()
 	result = res[0].Interface()
 
 	var boolResult bool
@@ -571,6 +580,7 @@ func establishSSHConnection(socketKey string, socketAddress string) bool {
 	conn, err := net.DialTimeout("tcp", socketAddress, time.Duration(ConnectTimeout)*time.Second)
 	if err != nil {
 		AddToErrors(socketKey, function+" - "+socketKey+" - SSH dial error: "+err.Error())
+		recordTransportFailure(socketKey, "SSH dial error: "+err.Error())
 		return false
 	}
 	c, chans, reqs, err := ssh.NewClientConn(conn, socketAddress, sshConfig)
@@ -597,16 +607,21 @@ func establishSSHConnection(socketKey string, socketAddress string) bool {
 	_ = session.Close()
 
 	// Success: store SSH client for per-command sessions
+	connectionsMutex.Lock()
 	connectionsSSH[socketKey] = client
+	connectionsMutex.Unlock()
+	recordTransportSuccess(socketKey)
 	Log(function + " - " + socketKey + " - SSH connection successfully established")
 	return true
 }
 
-// Must be called with connectionsMutex held
+// Must be called with this device's socket lock held (lockSocket)
 func establishSocketConnectionIfNeeded(socketKey string) bool {
 	function := "establishSocketConnectionIfNeeded"
+	// Called with this device's socket lock held (lockSocket). connectionsMutex is only taken
+	// for the map updates, so a slow dial doesn't hold up other devices.
 
-	if internalConnectionsMapExists(socketKey) {
+	if CheckConnectionsMapExists(socketKey) {
 		Log(function + " - " + socketKey + " - connection already in table")
 		return true
 	}
@@ -616,7 +631,7 @@ func establishSocketConnectionIfNeeded(socketKey string) bool {
 		socketAddress = strings.Split(socketAddress, "@")[1]
 	}
 
-	protocol := internalGetDeviceProtocol(socketKey)
+	protocol := GetDeviceProtocol(socketKey)
 
 	// Connect based on explicit protocol or fall back to global settings
 	switch protocol {
@@ -634,7 +649,9 @@ func establishSocketConnectionIfNeeded(socketKey string) bool {
 			return false
 		} else {
 			Log(function + " - " + socketKey + " - UDP connection successfully established")
+			connectionsMutex.Lock()
 			connectionsUDP[socketKey] = connection
+			connectionsMutex.Unlock()
 		}
 	case "ssh":
 		if !establishSSHConnection(socketKey, socketAddress) {
@@ -646,14 +663,19 @@ func establishSocketConnectionIfNeeded(socketKey string) bool {
 		connection, err := d.Dial("tcp", socketAddress)
 		if err != nil {
 			AddToErrors(socketKey, function+" - "+socketKey+" - q43fdsa error connecting TCP: "+err.Error())
+			recordTransportFailure(socketKey, "error connecting TCP: "+err.Error())
 			return false
 		} else if connection == nil {
 			AddToErrors(socketKey, function+" - "+socketKey+" - bfdwdf3 no error connecting TCP but connection is still nil")
 			return false
 		} else {
 			Log(function + " - " + socketKey + " - TCP connection successfully established")
-			connectionsTCP[socketKey] = connection.(*net.TCPConn)
-			global_reader[socketKey] = bufio.NewReader(connectionsTCP[socketKey])
+			tcpConnection := connection.(*net.TCPConn)
+			connectionsMutex.Lock()
+			connectionsTCP[socketKey] = tcpConnection
+			global_reader[socketKey] = bufio.NewReader(tcpConnection)
+			connectionsMutex.Unlock()
+			recordTransportSuccess(socketKey)
 		}
 	}
 
@@ -667,44 +689,53 @@ func establishSocketConnectionIfNeeded(socketKey string) bool {
 }
 
 func CloseSocketConnection(socketKey string) {
-	connectionsMutex.Lock()
+	unlock := lockSocket(socketKey)
 	internalCloseSocketConnection(socketKey)
-	connectionsMutex.Unlock()
+	unlock()
 }
 
+// Must be called with this device's socket lock held (lockSocket).
 func internalCloseSocketConnection(socketKey string) bool {
-	switch internalGetDeviceProtocol(socketKey) {
+	protocol := GetDeviceProtocol(socketKey)
+	connectionsMutex.Lock()
+	var toClose interface{ Close() error }
+	switch protocol {
 	case "udp":
 		if conn, ok := connectionsUDP[socketKey]; ok && conn != nil {
-			conn.Close()
-			delete(connectionsUDP, socketKey)
+			toClose = conn
 		}
+		delete(connectionsUDP, socketKey)
 	case "tcp", "telnet":
 		if conn, ok := connectionsTCP[socketKey]; ok && conn != nil {
-			conn.Close()
-			delete(connectionsTCP, socketKey)
+			toClose = conn
 		}
+		delete(connectionsTCP, socketKey)
+		delete(global_reader, socketKey)
 	case "ssh":
 		if client, ok := connectionsSSH[socketKey]; ok && client != nil {
-			_ = client.Close()
-			delete(connectionsSSH, socketKey)
+			toClose = client
 		}
+		delete(connectionsSSH, socketKey)
 	}
+	connectionsMutex.Unlock()
 	// we succeed no matter what - either it was gone already or we closed it or there never
 	//     was a connection to close (e.g. Bravia)
+	if toClose != nil {
+		_ = toClose.Close()
+	}
 	return true
 }
 
 // Internal utility to handle writing to SSH
-// Must be called with connectionsMutex held
+// Must be called with this device's socket lock held (lockSocket)
 func writeLineToSSHSocket(socketKey string, line string) bool {
 	function := "writeLineToSSHSocket"
 	if SSHMode == "per-command session" {
 		command := strings.TrimRight(line, "\n") // keep \r
 
 		// Create session with proper I/O handling
-		client, ok := connectionsSSH[socketKey]
-		if !ok || client == nil {
+		client := getSSHClient(socketKey)
+		if client == nil {
 			AddToErrors(socketKey, function+" - "+socketKey+" - SSH client not available")
 			return false
 		}
@@ -776,7 +807,7 @@ func writeLineToSSHSocket(socketKey string, line string) bool {
 		Log(function + " - Raw output: " + outputStr)
 
 		// Store for reading phase
-		global_reader[socketKey] = bufio.NewReader(strings.NewReader(outputStr + string(byte(GlobalDelimiter))))
+		setReader(socketKey, bufio.NewReader(strings.NewReader(outputStr+string(byte(GlobalDelimiter)))))
 		return true
 	} else {
 		// Add future modes here
@@ -787,18 +818,18 @@ func writeLineToSSHSocket(socketKey string, line string) bool {
 
 func WriteLineToSocket(socketKey string, line string) bool {
 	function := "WriteLineToSocket"
-	connectionsMutex.Lock()
-	defer connectionsMutex.Unlock()
+	unlock := lockSocket(socketKey)
+	defer unlock()
 
 	Log(function + " - writing: " + strings.Trim(line, "\r\n") + " to: " + socketKey)
 
-	if !internalConnectionsMapExists(socketKey) {
+	if !CheckConnectionsMapExists(socketKey) {
 		if !establishSocketConnectionIfNeeded(socketKey) {
 			return addToErrorsAndReturn("all", function+" - "+socketKey+" - bsfd456ty connection not in table and could not establish it", false)
 		}
 	}
 
-	protocol := internalGetDeviceProtocol(socketKey)
+	protocol := GetDeviceProtocol(socketKey)
 
 	// SSH
 	if protocol == "ssh" {
@@ -807,7 +838,11 @@ func WriteLineToSocket(socketKey string, line string) bool {
 
 	// UDP
 	if protocol == "udp" {
-		err := connectionsUDP[socketKey].SetWriteDeadline(time.Now().Add(time.Duration(WriteTimeout) * time.Second))
+		udpConnection := getUDPConn(socketKey)
+		if udpConnection == nil {
+			return addToErrorsAndReturn(socketKey, function+" - "+socketKey+" - UDP connection went away", false)
+		}
+		err := udpConnection.SetWriteDeadline(time.Now().Add(time.Duration(WriteTimeout) * time.Second))
 		if err != nil {
 			return addToErrorsAndReturn(socketKey, function+" - "+socketKey+" - bdsf34432 can't set write timeout with: "+err.Error(), false)
 		}
@@ -817,7 +852,7 @@ func WriteLineToSocket(socketKey string, line string) bool {
 			AddToErrors(socketKey, function+" - "+socketKey+" - 95d4mc error creating remoteaddress: "+err.Error())
 		}
 
-		bytesWritten, err := connectionsUDP[socketKey].WriteToUDP([]byte(line), remoteaddr)
+		bytesWritten, err := udpConnection.WriteToUDP([]byte(line), remoteaddr)
 		bytesWritten = bytesWritten // appease
 
 		if err != nil {
@@ -833,12 +868,16 @@ func WriteLineToSocket(socketKey string, line string) bool {
 			return true
 		}
 	} else { // TCP or Telnet
-		err := connectionsTCP[socketKey].SetWriteDeadline(time.Now().Add(time.Duration(WriteTimeout) * time.Second))
+		tcpConnection := getTCPConn(socketKey)
+		if tcpConnection == nil {
+			return addToErrorsAndReturn(socketKey, function+" - "+socketKey+" - TCP connection went away", false)
+		}
+		err := tcpConnection.SetWriteDeadline(time.Now().Add(time.Duration(WriteTimeout) * time.Second))
 		if err != nil {
 			return addToErrorsAndReturn(socketKey, function+" - "+socketKey+" - can't set write timeout with: "+err.Error(), false)
 		}
 
-		bytesWritten, err := connectionsTCP[socketKey].Write([]byte(line))
+		bytesWritten, err := tcpConnection.Write([]byte(line))
 		bytesWritten = bytesWritten // appease
 
 		if err != nil {
@@ -879,13 +918,13 @@ func ReadLineFromSocket(socketKey string) string {
 
 func tryReadLineFromSSHSocket(socketKey string) string {
 	function := "tryReadLineFromSSHSocket"
-	r, ok := global_reader[socketKey]
-	if !ok || r == nil {
+	r := getReader(socketKey)
+	if r == nil {
 		Log(function + " - " + socketKey + " - no cached SSH output")
 		return ""
 	}
 	data, _ := io.ReadAll(r) // read entire cached payload
-	delete(global_reader, socketKey)
+	deleteReader(socketKey)
 	ret := strings.TrimSpace(string(data))
 	Log(fmt.Sprintf("  %s - %s - read %d bytes (SSH)", function, socketKey, len(ret)))
 	return ret
@@ -895,17 +934,17 @@ func tryReadLineFromSSHSocket(socketKey string) string {
 func tryReadLineFromSocket(socketKey string) string {
 	function := "TryReadLineFromSocket"
 	// Log("tryReadLineFromSocket reading from: " + socketKey)
-	connectionsMutex.Lock()
-	defer connectionsMutex.Unlock()
+	unlock := lockSocket(socketKey)
+	defer unlock()
 
-	if !internalConnectionsMapExists(socketKey) {
+	if !CheckConnectionsMapExists(socketKey) {
 		if !establishSocketConnectionIfNeeded(socketKey) {
 			AddToErrors("all", function+" - ljk54v "+socketKey+" - connection not in table and could not establish it")
 			return ""
 		}
 	}
 
-	protocol := internalGetDeviceProtocol(socketKey)
+	protocol := GetDeviceProtocol(socketKey)
 	if protocol == "ssh" {
 		sshRet := tryReadLineFromSSHSocket(socketKey)
 		Log("  " + function + " " + socketKey + " - read : " + sshRet)
@@ -918,12 +957,17 @@ func tryReadLineFromSocket(socketKey string) string {
 	var bytesRead = 0
 	switch protocol {
 	case "tcp", "telnet":
-		err = connectionsTCP[socketKey].SetReadDeadline(time.Now().Add(time.Duration(TryReadTimeout) * time.Millisecond))
+		tcpConnection, reader := getTCPConn(socketKey), getReader(socketKey)
+		if tcpConnection == nil || reader == nil {
+			AddToErrors(socketKey, function+" - "+socketKey+" - TCP connection went away")
+			return ""
+		}
+		err = tcpConnection.SetReadDeadline(time.Now().Add(time.Duration(TryReadTimeout) * time.Millisecond))
 		if err != nil {
 			AddToErrors(socketKey, function+" - "+socketKey+" - n645ub can't set read timeout with: "+err.Error())
 			return ""
 		}
-		data, err = global_reader[socketKey].ReadBytes(byte(GlobalDelimiter)) // Read up to the delimiter character
+		data, err = reader.ReadBytes(byte(GlobalDelimiter)) // Read up to the delimiter character
 		//Log(fmt.Sprintf("RRRRRR  read: %v", string(data)))
 		if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
 			Log("tryReadLineFromSocket - " + socketKey + " - nothing to read")
@@ -939,13 +983,18 @@ func tryReadLineFromSocket(socketKey string) string {
 			return ""
 		}
 	case "udp":
-		err = connectionsUDP[socketKey].SetReadDeadline(time.Now().Add(time.Duration(TryReadTimeout) * time.Millisecond))
+		udpConnection := getUDPConn(socketKey)
+		if udpConnection == nil {
+			AddToErrors(socketKey, function+" - "+socketKey+" - UDP connection went away")
+			return ""
+		}
+		err = udpConnection.SetReadDeadline(time.Now().Add(time.Duration(TryReadTimeout) * time.Millisecond))
 		if err != nil {
 			AddToErrors(socketKey, function+" - "+socketKey+" - can't set read timeout with: "+err.Error())
 			return ""
 		}
 		var addr *net.UDPAddr
-		bytesRead, addr, err = connectionsUDP[socketKey].ReadFromUDP(data) // Read up to the delimiter character
+		bytesRead, addr, err = udpConnection.ReadFromUDP(data) // Read up to the delimiter character
 		if err != nil {
 			AddToErrors(socketKey, function+" - "+socketKey+" - 2131df Error reading: "+err.Error())
 		} else {
@@ -1067,30 +1116,30 @@ func internalGetDeviceProtocol(socketKey string) string {
 	}
 }
 
+// Log writes a debug-level line (see logging.go for levels and formats).
 func Log(text string) {
-	fmt.Println(getTimeStamp() + " - " + redactSecrets(text))
+	logAt(levelDebug, text, "")
 }
 
 func logError(text string) {
-	fmt.Println(getTimeStamp() + " - \033[1;31m" + redactSecrets(text) + "\033[0m")
+	logAt(levelError, text, "")
 }
 
 func getTimeStamp() string {
-	loc, _ := time.LoadLocation("America/New_York")
-	return time.Now().In(loc).Format("2006-01-02 15:04:05.000000")
+	return time.Now().In(logTimeZone()).Format("2006-01-02 15:04:05.000000")
 }
 
 // Prints the error and adds it the deviceErrors map
 func AddToErrors(socketKey string, errorMessage string) {
 	errorMessage = redactSecrets(errorMessage)
 	defer publishErrorEvent(socketKey, errorMessage) // runs after the unlock below
+	logErrorThrottled(socketKey, errorMessage)
 	deviceErrorsMutex.Lock()
-	Log("addToErrors - logging an error: " + errorMessage)
-	logError(errorMessage)
 	if _, ok := deviceErrors[socketKey]; !ok {
 		deviceErrors[socketKey] = make(map[string]string)
 	}
-	deviceErrors[socketKey][getTimeStamp()] = errorMessage
+	deviceErrors[socketKey][errorKey()] = errorMessage
+	trimErrorsLocked(socketKey)
 	deviceErrorsMutex.Unlock()
 }
 
@@ -1100,13 +1149,15 @@ func addToErrorsAndReturn(socketKey string, errorMessage string, toReturn bool) 
 	return toReturn
 }
 
-var callDevice = true // Hack to get around foibles of golang panic processing:
-// We need side effects (e.g. refresh scheduling) to happen even though we
-// panicked in device processing, we still need to finish processing in this function
-// so we call again and use a global to prevent device processing the second time.
-// Ugly, but it works.
-
 func endPointRefresh(arguments []string) bool {
+	return endPointRefreshCall(arguments, true)
+}
+
+// endPointRefreshCall does the work of endPointRefresh. callDevice false is used after a
+// driver panic: we still need the side effects (e.g. refresh scheduling) without calling
+// the device again. It's a parameter rather than a global so that concurrent refreshes
+// for other devices aren't affected.
+func endPointRefreshCall(arguments []string, callDevice bool) bool {
 	function := "endPointRefresh"
 
 	defer func() {
@@ -1153,28 +1204,37 @@ func endPointRefresh(arguments []string) bool {
 	}
 	deviceStatesMutex.Unlock()
 
-	deviceMutex.Lock()
+	var resp string = "unknown"
+	var err error = nil
+	deviceCalled := callDevice
+	if callDevice && !allowDeviceRead(socketKey) {
+		// offline and not due for a probe: don't wait out another connect timeout
+		deviceCalled = false
+		err = errDeviceOffline
+		readMetrics.skipped.Add(1)
+		publishCacheEvent(cacheEvent{kind: eventRefresh, socketKey: socketKey, endPoint: endPoint,
+			setting: setting, arg1: arg1, arg2: arg2, err: err})
+	}
+
+	unlockDevice := lockDevice(socketKey)
 	defer func() {
 		if r := recover(); r != nil {
 			retMsg := fmt.Sprintf(function+" - vsdser546 unhandled panic: %v stack: %v", r, string(debug.Stack()[:]))
 			AddToErrors(socketKey, retMsg)
 			publishCacheEvent(cacheEvent{kind: eventRefresh, socketKey: socketKey, endPoint: endPoint,
 				setting: setting, arg1: arg1, arg2: arg2, err: errors.New("device driver panicked")})
-			callDevice = false // make the recursive call noted above
-			deviceMutex.Unlock()
-			dataUpdated = endPointRefresh(arguments)
-			callDevice = true // let the next invocation try the device again
+			unlockDevice()
+			dataUpdated = endPointRefreshCall(arguments, false) // finish the side effects without the device
 		}
 	}()
-	var resp string = "unknown"
-	var err error = nil
-	deviceCalled := callDevice
-	if callDevice {
+	if deviceCalled {
 		// Log("Accessing the device!!")
+		started := time.Now()
 		resp, err = doDeviceSpecificGet(socketKey, setting, arg1, arg2)
+		readMetrics.observe(time.Since(started), err)
 		// Log("response = " + resp)
 	}
-	deviceMutex.Unlock()
+	unlockDevice()
 
 	if err == nil {
 		// Log(fmt.Sprintf(function + " - putting %v into deviceStates[%v][%v]", resp, socketKey, endPoint))
@@ -1183,10 +1243,15 @@ func endPointRefresh(arguments []string) bool {
 		deviceStatesMutex.Unlock()
 		dataUpdated = true
 	} else {
-		AddToErrors(socketKey, function+" - "+socketKey+" - nhtg4653w couldn't get the setting: "+setting)
+		if err != errDeviceOffline {
+			AddToErrors(socketKey, function+" - "+socketKey+" - nhtg4653w couldn't get the setting: "+setting)
+		}
 		refreshError = true
 	}
 	if deviceCalled {
+		if err == nil {
+			recordTransportSuccess(socketKey)
+		}
 		// wakes GET requests waiting on a cache miss and feeds WebSocket subscribers
 		publishCacheEvent(cacheEvent{kind: eventRefresh, socketKey: socketKey, endPoint: endPoint,
 			setting: setting, arg1: arg1, arg2: arg2, value: resp, err: err})
@@ -1209,11 +1274,13 @@ func endPointRefresh(arguments []string) bool {
 		Log(function + " - " + socketKey + " " + endPoint + " - device not freshly in use, no need to keep refreshing it")
 		deviceStatesMutex.Lock()
 		delete(deviceStates[socketKey], endPoint)
-		if len(deviceStates[socketKey]) == 0 {
+		deviceDropped := len(deviceStates[socketKey]) == 0
+		if deviceDropped {
 			delete(deviceStates, socketKey)
 			Log(function + " - " + socketKey + " - no endpoints being refreshed, removing device from cache")
 		}
 		deviceStatesMutex.Unlock()
+		forgetEndpointBookkeeping(socketKey, endPoint, deviceDropped) // lastQueried is locked here
 	}
 	lastQueriedMutex.Unlock()
 
@@ -1284,17 +1351,19 @@ func updateDoOnce(arguments []string) bool {
 	endPoint := setting + strings.Join(endPointArgs, "")
 	setValue := arguments[len(arguments)-1]
 
-	deviceMutex.Lock()
+	unlockDevice := lockDevice(socketKey)
 	defer func() {
 		if r := recover(); r != nil {
 			retMsg := fmt.Sprintf(function+" - bf34fsd unhandled panic: %v stack: %v", r, string(debug.Stack()[:]))
 			AddToErrors(socketKey, retMsg)
-			deviceMutex.Unlock()
+			unlockDevice()
 			setFailed(socketKey, setting, endPointArgs, errors.New("device driver panicked"))
 		}
 	}()
+	started := time.Now()
 	resp, err := doDeviceSpecificSet(socketKey, setting, arg1, arg2, arg3)
-	deviceMutex.Unlock()
+	setMetrics.observe(time.Since(started), err)
+	unlockDevice()
 	resp = resp // appease
 
 	if !KeepAlive {
@@ -1305,6 +1374,7 @@ func updateDoOnce(arguments []string) bool {
 		setFailed(socketKey, setting, endPointArgs, err)
 		return false
 	}
+	recordTransportSuccess(socketKey)
 	publishCacheEvent(cacheEvent{kind: eventSet, socketKey: socketKey, endPoint: endPoint, setting: setting, value: setValue})
 
 	// we already put the set value in the cache before this function was called, so no need to do that now
@@ -1396,8 +1466,10 @@ func HTTPRequest(socketKey string, requestType string, requestURL string, header
 	if err != nil {
 		errMsg := fmt.Sprintf(function+" - 423d5anl HTTP client.DO error: %v", err)
 		AddToErrors(socketKey, errMsg)
+		recordTransportFailure(socketKey, errMsg)
 		return nil, 0, errMsg, err
 	}
+	recordTransportSuccess(socketKey)
 
 	defer resp.Body.Close()
 

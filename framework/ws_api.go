@@ -36,6 +36,13 @@ type wsHub struct {
 }
 
 var hub = &wsHub{clients: map[*wsClient]struct{}{}}
+
+func (h *wsHub) clientCount() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.clients)
+}
+
 var hubOnce sync.Once
 
 func startWebSocketHub() {

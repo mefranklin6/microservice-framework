@@ -31,12 +31,23 @@ The setting names and their arguments come from the driver, e.g. `GET /devices/s
 
 Devices can also be loaded at startup from a JSON array, in the file named by `DEVICES_FILE` or in `DEVICES_JSON`. The API never returns a password, and passwords are removed from logs and error messages.
 
+`DEVICES_FILE` is checked for changes every 30 seconds. Devices added to the file are registered, changed ones are updated, and ones removed from the file are removed. Devices registered through the API are left alone.
+
 ### When a value isn't cached yet
 The first read of a setting has no cached value. By default the GET answers `503` with `Retry-After`, and the device read is queued. To wait for the device instead, send `Prefer: wait=5` (seconds) or `?wait=5000` (milliseconds):
 
 - `200` with the device's value
 - `502` if the device read failed
 - `504` if the device didn't answer in time; the read stays queued
+
+### Devices that can't be reached
+After 3 connection failures in a row, a device is marked offline:
+
+- Reads answer `502` with `{"error": "device offline", "since": "..."}` at once, instead of waiting for a connection timeout.
+- While clients keep asking for it, the device is retried in the background: first after 10 seconds, then less and less often, up to every 5 minutes.
+- The first successful connection marks it online again.
+
+`GET /devices/{id}` includes the device's `health`: `status` (`online`, `offline` or `unknown`), `lastSuccess` and `lastError`.
 
 ### Waiting for a change to be confirmed
 A PUT answers `202` as soon as the change is queued. With `Prefer: wait` or `?wait`, it answers once the device has accepted (`200`) or rejected (`502`) the change, or `504` on timeout. When a device rejects a change, its cached value is dropped and read back from the device.
@@ -48,6 +59,8 @@ A PUT answers `202` as soon as the change is queued. With `Prefer: wait` or `?wa
 | `GET /devices/{id}/errors` | Read and clear a device's errors |
 | `GET /errors` | Read and clear errors not tied to a device |
 | `GET /healthz` | Liveness check, never needs the API key |
+| `GET /status` | Device counts by status, queue depth, running calls |
+| `GET /metrics` | Prometheus metrics: device calls and their duration, devices by status, queue depth, WebSocket clients |
 | `GET /info` | Microservice name and framework version |
 | `GET /openapi.json` | OpenAPI 3.1 document |
 
@@ -76,8 +89,20 @@ Set these environment variables on the container. Drivers can also set the match
 | `WEBSOCKET_SEND_BUFFER` | `256` | Messages queued per client; a client that falls this far behind is disconnected |
 | `WEBSOCKET_PING_S` | `30` | Keepalive ping interval |
 | `WEBSOCKET_ALLOWED_ORIGINS` | none | Browser origins allowed to connect, e.g. `panel.example.edu` |
+| `DEVICE_CONCURRENCY` | `serial` | `serial` runs one device call at a time across the microservice. `parallel` runs calls for different devices at the same time; only use it with drivers that support it. |
+| `MAX_CONCURRENT_DEVICE_CALLS` | `128` | Most device calls running at once in `parallel` mode |
+| `OFFLINE_AFTER_FAILURES` | `3` | Connection failures in a row before a device is offline |
+| `OFFLINE_RETRY_MAX_S` | `300` | Longest wait between retries of an offline device |
+| `DEVICES_FILE_CHECK_S` | `30` | How often `DEVICES_FILE` is checked for changes; `0` turns it off |
+| `FUNCTION_STACK_FULL` | `50000` | Queue length that is reported as an error |
+| `LOG_LEVEL` | `info` | `error`, `warn`, `info` or `debug` |
+| `LOG_FORMAT` | `text` | `text` or `json` |
+| `TZ` | `America/New_York` | Time zone of log timestamps |
 
-Device calls run one at a time across the whole microservice, so a wait includes time spent behind other devices' calls.
+In `serial` mode, a wait includes time spent behind other devices' calls.
+
+### Logs
+At `info`, the log shows startup, device registration, devices going offline and coming back, and errors. The same error for a device is logged at most once a minute, with a count of the repeats. `debug` adds every device call and HTTP request, naming the client from `X-Forwarded-For` when there is one.
 
 ## Describing Driver Endpoints
 Drivers can describe their endpoints so they appear by name in `/openapi.json`. Endpoints that aren't described still work through the generic `/devices/{id}/{setting}/...` routes.

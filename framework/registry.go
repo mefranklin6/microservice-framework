@@ -5,12 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // Device is one device the microservice controls. Control systems register devices by id
@@ -175,6 +177,8 @@ func forgetSocketKeyIfUnused(socketKey string) {
 	lastQueriedMutex.Lock()
 	delete(lastQueried, socketKey)
 	lastQueriedMutex.Unlock()
+	forgetEventBookkeeping(socketKey)
+	forgetHealth(socketKey)
 }
 
 func getDevice(id string) (*Device, bool) {
@@ -251,30 +255,123 @@ func redactSecrets(text string) string {
 }
 
 // loadDevicesFromEnvironment registers devices listed in the file named by DEVICES_FILE
-// and/or in the DEVICES_JSON environment variable. Both hold a JSON array of devices.
+// and in DEVICES_JSON (both JSON arrays of Device). Called once at startup.
 func loadDevicesFromEnvironment() error {
-	var sources [][]byte
 	if path := os.Getenv("DEVICES_FILE"); path != "" {
-		data, err := os.ReadFile(path)
+		info, err := os.Stat(path)
 		if err != nil {
 			return fmt.Errorf("reading DEVICES_FILE: %w", err)
 		}
-		sources = append(sources, data)
+		devicesFileMutex.Lock()
+		devicesFileModTime = info.ModTime()
+		devicesFileMutex.Unlock()
+		if err := syncDevicesFile(path); err != nil {
+			return err
+		}
 	}
 	if inline := os.Getenv("DEVICES_JSON"); inline != "" {
-		sources = append(sources, []byte(inline))
-	}
-	for _, data := range sources {
 		var list []Device
-		if err := json.Unmarshal(data, &list); err != nil {
-			return fmt.Errorf("devices must be a JSON array: %w", err)
+		if err := json.Unmarshal([]byte(inline), &list); err != nil {
+			return fmt.Errorf("DEVICES_JSON must be a JSON array: %w", err)
 		}
 		for _, d := range list {
 			if _, err := putDevice(d, true); err != nil {
 				return fmt.Errorf("device %q: %w", d.ID, err)
 			}
-			Log("Registered device " + d.ID)
+			LogInfo("Registered device " + d.ID)
 		}
 	}
 	return nil
+}
+
+// DevicesFileCheckEvery is how often, in seconds, DEVICES_FILE is checked for changes.
+var DevicesFileCheckEvery = 30
+
+var (
+	devicesFileMutex   sync.Mutex
+	devicesFileModTime time.Time
+	// devices registered from DEVICES_FILE, by id, with the record as last read
+	devicesFromFile = map[string]Device{}
+)
+
+// syncDevicesFile makes the registry match the devices file: new and changed records are
+// registered, and devices that came from the file but are no longer in it are removed.
+// Devices added through the API are left alone. Nothing changes if the file doesn't parse.
+func syncDevicesFile(path string) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("reading DEVICES_FILE: %w", err)
+	}
+	var list []Device
+	if err := json.Unmarshal(data, &list); err != nil {
+		return fmt.Errorf("DEVICES_FILE must be a JSON array: %w", err)
+	}
+	devicesFileMutex.Lock()
+	defer devicesFileMutex.Unlock()
+
+	listed := make(map[string]bool, len(list))
+	var firstErr error
+	for _, d := range list {
+		listed[d.ID] = true
+		if old, ok := devicesFromFile[d.ID]; ok && reflect.DeepEqual(old, d) {
+			continue
+		}
+		if _, err := putDevice(d, true); err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("device %q: %w", d.ID, err)
+			}
+			AddToErrors("all", "DEVICES_FILE - device "+d.ID+": "+err.Error())
+			continue
+		}
+		devicesFromFile[d.ID] = d
+		LogInfo("Registered device " + d.ID)
+	}
+	for id := range devicesFromFile {
+		if !listed[id] {
+			delete(devicesFromFile, id)
+			if deleteDevice(id) {
+				LogInfo("Removed device " + id + " (no longer in DEVICES_FILE)")
+			}
+		}
+	}
+	return firstErr
+}
+
+// watchDevicesFile re-reads DEVICES_FILE when its modification time changes.
+func watchDevicesFile() {
+	path := os.Getenv("DEVICES_FILE")
+	if path == "" || DevicesFileCheckEvery <= 0 {
+		return
+	}
+	ticker := time.NewTicker(time.Duration(DevicesFileCheckEvery) * time.Second)
+	defer ticker.Stop()
+	for range ticker.C {
+		checkDevicesFile(path)
+	}
+}
+
+func checkDevicesFile(path string) {
+	info, err := os.Stat(path)
+	if err != nil {
+		logErrorThrottled("all", "DEVICES_FILE - "+err.Error())
+		return
+	}
+	devicesFileMutex.Lock()
+	changed := !info.ModTime().Equal(devicesFileModTime)
+	devicesFileMutex.Unlock()
+	if !changed {
+		return
+	}
+	if err := syncDevicesFile(path); err != nil {
+		LogWarn("DEVICES_FILE reload: " + err.Error())
+		var syntaxErr *json.SyntaxError
+		var typeErr *json.UnmarshalTypeError
+		if errors.As(err, &syntaxErr) || errors.As(err, &typeErr) {
+			return // probably caught mid-write; try again next time
+		}
+	}
+	devicesFileMutex.Lock()
+	devicesFileModTime = info.ModTime()
+	devicesFileMutex.Unlock()
+	LogInfo("Reloaded DEVICES_FILE")
 }

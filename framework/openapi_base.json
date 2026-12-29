@@ -46,6 +46,28 @@
         }
       }
     },
+    "/status": {
+      "get": {
+        "tags": ["Service"],
+        "summary": "Device counts by status, queue depth and running calls",
+        "operationId": "getStatus",
+        "responses": {
+          "200": { "description": "Service status", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Status" } } } },
+          "401": { "$ref": "#/components/responses/Unauthorized" }
+        }
+      }
+    },
+    "/metrics": {
+      "get": {
+        "tags": ["Service"],
+        "summary": "Prometheus metrics",
+        "operationId": "getMetrics",
+        "responses": {
+          "200": { "description": "Metrics in the Prometheus text format", "content": { "text/plain": { "schema": { "type": "string" } } } },
+          "401": { "$ref": "#/components/responses/Unauthorized" }
+        }
+      }
+    },
     "/openapi.json": {
       "get": {
         "tags": ["Service"],
@@ -106,7 +128,7 @@
         "summary": "Get a registered device",
         "operationId": "getDevice",
         "responses": {
-          "200": { "description": "The device (password redacted)", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/DeviceView" } } } },
+          "200": { "description": "The device (password redacted) and its health", "content": { "application/json": { "schema": { "allOf": [{ "$ref": "#/components/schemas/DeviceView" }, { "type": "object", "properties": { "health": { "$ref": "#/components/schemas/DeviceHealth" } } }] } } } },
           "401": { "$ref": "#/components/responses/Unauthorized" },
           "404": { "$ref": "#/components/responses/NotFound" }
         }
@@ -200,7 +222,7 @@
       "Unauthorized": { "description": "Missing or invalid API key", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
       "NotFound": { "description": "No device with this id", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
       "DriverError": { "description": "The driver produced a value that isn't JSON", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
-      "DeviceError": { "description": "The device read or change failed", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+      "DeviceError": { "description": "The device read or change failed, or the device is offline (error \"device offline\", with since)", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
       "NotCachedYet": { "description": "No value cached yet and no wait requested; a device read is queued", "headers": { "Retry-After": { "schema": { "type": "integer" } } }, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
       "DeviceTimeout": { "description": "The device didn't answer within the wait; the work stays queued", "headers": { "Retry-After": { "schema": { "type": "integer" } } }, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } }
     },
@@ -240,7 +262,30 @@
           "updated": { "type": "string", "format": "date-time", "description": "When the value was last read or written" }
         }
       },
-      "Error": { "type": "object", "required": ["error"], "properties": { "error": { "type": "string" } } },
+      "Error": { "type": "object", "required": ["error"], "properties": { "error": { "type": "string" }, "since": { "type": "string", "format": "date-time", "description": "With \"device offline\": when the device went offline" } } },
+      "DeviceHealth": {
+        "type": "object",
+        "properties": {
+          "status": { "type": "string", "enum": ["online", "offline", "unknown"] },
+          "offlineSince": { "type": "string", "format": "date-time" },
+          "lastSuccess": { "type": "string", "format": "date-time" },
+          "lastError": { "type": "string" },
+          "lastErrorAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "Status": {
+        "type": "object",
+        "properties": {
+          "name": { "type": "string" },
+          "frameworkVersion": { "type": "string" },
+          "deviceConcurrency": { "type": "string", "enum": ["serial", "parallel"] },
+          "devices": { "type": "object", "properties": { "total": { "type": "integer" }, "online": { "type": "integer" }, "offline": { "type": "integer" }, "unknown": { "type": "integer" } } },
+          "queueDepth": { "type": "integer" },
+          "callsRunning": { "type": "integer" },
+          "websocketClients": { "type": "integer" },
+          "uptimeSeconds": { "type": "integer" }
+        }
+      },
       "ErrorList": {
         "type": "array",
         "items": { "type": "object", "properties": { "time": { "type": "string" }, "message": { "type": "string" } } }

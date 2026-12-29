@@ -12,7 +12,7 @@ import (
 )
 
 // FrameworkVersion is reported by /info and in the OpenAPI document.
-const FrameworkVersion = "2.0.0"
+const FrameworkVersion = "2.1.0"
 
 //go:embed openapi_base.json
 var openAPIBase []byte

@@ -48,9 +48,23 @@ func applyEnvOverrides() {
 		webSocketAllowedOrigins = strings.Split(v, ",")
 	}
 	serviceAPIKey = os.Getenv("API_KEY")
+
+	envInt("MAX_CONCURRENT_DEVICE_CALLS", &MaxConcurrentDeviceCalls)
+	envInt("FUNCTION_STACK_FULL", &FunctionStackFull)
+	envInt("OFFLINE_AFTER_FAILURES", &OfflineAfterFailures)
+	envInt("OFFLINE_RETRY_MAX_S", &OfflineRetryMax)
+	envInt("DEVICES_FILE_CHECK_S", &DevicesFileCheckEvery)
+	if v := strings.ToLower(strings.TrimSpace(os.Getenv("DEVICE_CONCURRENCY"))); v != "" {
+		if v == "serial" || v == "parallel" {
+			DeviceConcurrency = v
+		} else {
+			AddToErrors("all", "applyEnvOverrides - ignoring DEVICE_CONCURRENCY: must be serial or parallel")
+		}
+	}
 }
 
 func registerMicroserviceFunctions(router *echo.Echo) {
+	router.Use(logRequests)
 	router.Use(requireAPIKey)
 
 	router.GET("/", getInfo)
@@ -59,6 +73,8 @@ func registerMicroserviceFunctions(router *echo.Echo) {
 	router.GET("/openapi.json", getOpenAPI)
 	router.GET("/asyncapi.json", getAsyncAPI)
 	router.GET("/errors", getServiceErrors)
+	router.GET("/metrics", getMetrics)
+	router.GET("/status", getStatus)
 
 	router.GET("/devices", getDevices)
 	router.POST("/devices", postDevice)
@@ -74,6 +90,7 @@ func registerMicroserviceFunctions(router *echo.Echo) {
 	if EnableWebSocket {
 		startWebSocketHub()
 		router.GET("/ws", handleWebSocket)
+		LogInfo("WebSocket API enabled at /ws")
 	}
 
 	// make sure all functions meant to be stacked are listed here
@@ -88,6 +105,25 @@ func registerMicroserviceFunctions(router *echo.Echo) {
 var stubStorageOnce sync.Once
 
 // ---- middleware and helpers ----
+
+// logRequests logs each request at debug level, naming the client. Behind the gateway the
+// client is the first address in X-Forwarded-For.
+func logRequests(next echo.HandlerFunc) echo.HandlerFunc {
+	return func(c echo.Context) error {
+		if !logEnabled(levelDebug) {
+			return next(c)
+		}
+		client := c.Request().RemoteAddr
+		if fwd := c.Request().Header.Get("X-Forwarded-For"); fwd != "" {
+			client = strings.TrimSpace(strings.SplitN(fwd, ",", 2)[0])
+		}
+		started := time.Now()
+		err := next(c)
+		logAt(levelDebug, "HTTP "+c.Request().Method+" "+redactSecrets(c.Request().URL.Path)+
+			" from "+client+" -> "+strconv.Itoa(c.Response().Status)+" in "+time.Since(started).String(), "")
+		return err
+	}
+}
 
 func requireAPIKey(next echo.HandlerFunc) echo.HandlerFunc {
 	return func(c echo.Context) error {
@@ -184,9 +220,12 @@ func takeErrors(socketKey string) []map[string]string {
 	deviceErrorsMutex.Unlock()
 	list := make([]map[string]string, 0, len(errs))
 	for t, m := range errs {
-		list = append(list, map[string]string{"time": t, "message": m})
+		list = append(list, map[string]string{"time": errorTime(t), "message": m, "key": t})
 	}
-	sort.Slice(list, func(i, j int) bool { return list[i]["time"] < list[j]["time"] })
+	sort.Slice(list, func(i, j int) bool { return list[i]["key"] < list[j]["key"] })
+	for _, e := range list {
+		delete(e, "key")
+	}
 	return list
 }
 
@@ -226,7 +265,9 @@ func getDeviceRecord(c echo.Context) error {
 	if d == nil {
 		return err
 	}
-	return c.JSON(http.StatusOK, d.publicView())
+	v := d.publicView()
+	v["health"] = deviceHealthView(d.socketKey)
+	return c.JSON(http.StatusOK, v)
 }
 
 func deleteDeviceRecord(c echo.Context) error {
@@ -316,6 +357,18 @@ func readEndpoint(ctx context.Context, d *Device, setting, arg1, arg2 string, wa
 		}
 	}
 	touchLastQueried(socketKey) // extends the refresh cycle
+
+	// An offline device answers at once instead of tying the caller up for a connect
+	// timeout. One background read per backoff interval checks whether it's back.
+	if offline, since, probe := offlineStatus(socketKey); offline {
+		if probe {
+			queueRefresh(socketKey, setting, arg1, arg2, true)
+		}
+		return apiResult{status: http.StatusBadGateway, body: map[string]interface{}{
+			"error": "device offline",
+			"since": since.UTC().Format(time.RFC3339),
+		}}
+	}
 
 	if value, ok := cachedValue(socketKey, endPoint); ok {
 		var parsed interface{}

@@ -50,6 +50,10 @@ func stubFor(socketKey string) *stubDevice {
 }
 
 func stubGet(socketKey, setting, arg1, arg2 string) (string, error) {
+	if p := activeProbe.Load(); p != nil {
+		p.enter(socketKey)
+		defer p.leave(socketKey)
+	}
 	s := stubFor(socketKey)
 	atomic.AddInt32(&s.getCalls, 1)
 	s.mu.Lock()
@@ -166,7 +170,8 @@ func do(t *testing.T, method, url, body string, headers ...string) response {
 func register(t *testing.T, srv *httptest.Server, id, host string, extra string) {
 	t.Helper()
 	body := `{"id":"` + id + `","host":"` + host + `","protocol":"tcp"` + extra + `}`
-	if r := do(t, "POST", srv.URL+"/devices", body); r.status != http.StatusCreated {
+	// 200 when an earlier run (go test -count) already registered it
+	if r := do(t, "POST", srv.URL+"/devices", body); r.status != http.StatusCreated && r.status != http.StatusOK {
 		t.Fatalf("register %s: %d %s", id, r.status, r.raw)
 	}
 }
