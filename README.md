@@ -7,6 +7,8 @@ This is the shared framework used by the OpenAV device microservices. A device d
 - Clients can choose to wait for the real device value, or for a change to be confirmed.
 - An optional WebSocket pushes changes as they happen.
 
+This is a fork of [Dartmouth-OpenAV/microservice-framework](https://github.com/Dartmouth-OpenAV/microservice-framework). See [Changes from Dartmouth's OpenAV framework](docs/changes-from-dartmouth.md) for how it differs.
+
 This repository should be added to microservices as a submodule to facilitate pulling changes.
 
 ## Using the API

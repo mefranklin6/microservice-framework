@@ -1,4 +1,4 @@
-//version 2.1.0
+//version 2.2.0
 
 package framework
 
@@ -636,11 +636,9 @@ func establishSocketConnectionIfNeeded(socketKey string) bool {
 	// Connect based on explicit protocol or fall back to global settings
 	switch protocol {
 	case "udp":
-		// UDP connection logic
-		//We use ListenUDP instead of Dial in case a UDP device responds from a different port than the one we send to.
-		listeningPort := ":" + fmt.Sprint(DefaultSocketPort)
-		locaddr, err := net.ResolveUDPAddr("udp", listeningPort)
-		connection, err := net.ListenUDP("udp", locaddr)
+		// UDP devices share one listener on DefaultSocketPort (see udp.go). We listen instead of
+		// dialing in case a UDP device responds from a different port than the one we send to.
+		connection, err := openUDP(socketKey, socketAddress)
 		if err != nil {
 			AddToErrors(socketKey, function+" - "+socketKey+" - 423fsdaa error connecting UDP: "+err.Error())
 			return false
@@ -701,9 +699,7 @@ func internalCloseSocketConnection(socketKey string) bool {
 	var toClose interface{ Close() error }
 	switch protocol {
 	case "udp":
-		if conn, ok := connectionsUDP[socketKey]; ok && conn != nil {
-			toClose = conn
-		}
+		// the socket is shared with other UDP devices: closeUDP below closes it with the last one
 		delete(connectionsUDP, socketKey)
 	case "tcp", "telnet":
 		if conn, ok := connectionsTCP[socketKey]; ok && conn != nil {
@@ -718,6 +714,9 @@ func internalCloseSocketConnection(socketKey string) bool {
 		delete(connectionsSSH, socketKey)
 	}
 	connectionsMutex.Unlock()
+	if protocol == "udp" {
+		closeUDP(socketKey)
+	}
 	// we succeed no matter what - either it was gone already or we closed it or there never
 	//     was a connection to close (e.g. Bravia)
 	if toClose != nil {
@@ -846,10 +845,9 @@ func WriteLineToSocket(socketKey string, line string) bool {
 		if err != nil {
 			return addToErrorsAndReturn(socketKey, function+" - "+socketKey+" - bdsf34432 can't set write timeout with: "+err.Error(), false)
 		}
-		socketAddress := strings.Split(socketKey, "@")[1]
-		remoteaddr, err := net.ResolveUDPAddr("udp", socketAddress)
-		if err != nil {
-			AddToErrors(socketKey, function+" - "+socketKey+" - 95d4mc error creating remoteaddress: "+err.Error())
+		remoteaddr := udpRemote(socketKey)
+		if remoteaddr == nil {
+			return addToErrorsAndReturn(socketKey, function+" - "+socketKey+" - 95d4mc no remote address for the UDP device", false)
 		}
 
 		bytesWritten, err := udpConnection.WriteToUDP([]byte(line), remoteaddr)
@@ -983,22 +981,12 @@ func tryReadLineFromSocket(socketKey string) string {
 			return ""
 		}
 	case "udp":
-		udpConnection := getUDPConn(socketKey)
-		if udpConnection == nil {
-			AddToErrors(socketKey, function+" - "+socketKey+" - UDP connection went away")
-			return ""
-		}
-		err = udpConnection.SetReadDeadline(time.Now().Add(time.Duration(TryReadTimeout) * time.Millisecond))
-		if err != nil {
-			AddToErrors(socketKey, function+" - "+socketKey+" - can't set read timeout with: "+err.Error())
-			return ""
-		}
-		var addr *net.UDPAddr
-		bytesRead, addr, err = udpConnection.ReadFromUDP(data) // Read up to the delimiter character
-		if err != nil {
+		// one packet from this device, handed over by the shared listener (udp.go)
+		var packet []byte
+		packet, err = readUDP(socketKey, time.Duration(TryReadTimeout)*time.Millisecond)
+		bytesRead = copy(data, packet) // like a read into data: at most 1024 bytes
+		if netErr, ok := err.(net.Error); err != nil && !(ok && netErr.Timeout()) {
 			AddToErrors(socketKey, function+" - "+socketKey+" - 2131df Error reading: "+err.Error())
-		} else {
-			Log("Read from address: " + addr.String())
 		}
 		//if (err != nil) {
 		//time.Sleep(100)  // sleep to give the remote UDP device a chance to get the packet back

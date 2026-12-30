@@ -20,9 +20,3 @@ To fix one:
 2. Until it's merged, carry the fix as a patch in `openav-builds`, applied before the build.
 3. Run the parallel load test against it.
 4. Switch it to `parallel` in `deploy/drivers.yml` and lower its replica count.
-
-## High priority: UDP drivers can't serve more than one device per container
-
-attero-tech-bt and visca-ip use UDP. For every device, the framework opens a listener on the same local port (`DefaultSocketPort`, in `establishSocketConnectionIfNeeded`), so the second device fails with "address already in use". Until this is fixed, those containers can serve only one device each.
-
-This is in the framework, not the drivers, so it can be fixed in this repository: one shared listener per local port, handing each reply to the device it came from by remote address.
